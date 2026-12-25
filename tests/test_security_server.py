@@ -246,7 +246,7 @@ def test_every_host_option_is_scope_checked(server, name):
             run_msf(server, {name: odd})
 
 
-@pytest.mark.parametrize("name", ["Proxies", "SRVHOST", "LHOST", "SOME_NEW_HOST_OPTION"])
+@pytest.mark.parametrize("name", ["Proxies", "SRVHOST", "LHOST", "ACTION", "SOME_NEW_HOST_OPTION"])
 def test_unknown_option_is_refused_when_scope_is_enforced(server, name):
     with pytest.raises(PermissionError, match="msf_options"):
         run_msf(server, {name: "10.0.0.5"})

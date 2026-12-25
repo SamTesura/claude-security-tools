@@ -884,8 +884,9 @@ async def john_crack(
 # METASPLOIT
 MSF_MODULES_DIR = "/usr/share/metasploit-framework/modules"
 # Scanners accepted by default. Each one was checked in Metasploit's source: it acts
-# on RHOSTS only, and none of the options below reaches a local file, a command or
-# another host. A list of what to refuse was not enough: Metasploit has hundreds of
+# on RHOSTS only, and none of the options below makes it run a command, contact
+# another host, or read or write a file of the caller's choosing other than a
+# wordlist. A list of what to refuse was not enough: Metasploit has hundreds of
 # modules, some broadcast, call an outside service or write to local files, and every
 # rebuild brings new ones. The operator can allow more under "msf_modules" in the
 # scope file.
@@ -942,7 +943,7 @@ _MSF_PLAIN_OPTIONS = {
             "SSL VERBOSE SHOWPROGRESS BLANK_PASSWORDS USER_AS_PASS STOP_ON_SUCCESS "
             "ANONYMOUS_LOGIN CREATESESSION"
         ),
-        r"[A-Za-z0-9_. \-]+": "SSLVERSION METHOD HTTP_METHOD ACTION VERSION",
+        r"[A-Za-z0-9_. \-]+": "SSLVERSION METHOD HTTP_METHOD VERSION",
         r".*": (
             "TARGETURI URI PATH USERAGENT HTTPUSERNAME HTTPPASSWORD USERNAME PASSWORD SMBUSER "
             "SMBPASS SMBDOMAIN SMBSHARE SHARE DATABASE COMMUNITY FTPUSER FTPPASS"
@@ -1030,7 +1031,7 @@ async def msfconsole_run(module: str, options: Dict[str, str], action: str = "ru
     Args:
         module: Full module path (e.g. 'auxiliary/scanner/ssh/ssh_version'). Common scanners
             are allowed; any other module needs the operator's OK in the scope file.
-        options: Dict of option name → value. RHOSTS is required. Host options (RHOSTS,
+        options: Dict of option name → value. The common scanners need RHOSTS. Host options (RHOSTS,
             DHOST, ...) must be in scope; an option the server does not know is refused
             until the operator allows it in the scope file.
         action: 'run' or 'check'
