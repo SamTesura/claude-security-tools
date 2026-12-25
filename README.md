@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Platform](https://img.shields.io/badge/Platform-WSL%202-blue.svg)](https://docs.microsoft.com/en-us/windows/wsl/)
 [![Kali Linux](https://img.shields.io/badge/OS-Kali%20Linux-557C94.svg)](https://www.kali.org/)
-[![Version](https://img.shields.io/badge/version-1.1.0-green.svg)](#whats-new-in-v110)
+[![Version](https://img.shields.io/badge/version-1.2.0-green.svg)](#whats-new-in-v120)
 
 > Run professional security testing tools (Nmap, Nikto, SQLmap, WPScan, and more) directly through Claude AI using MCP (Model Context Protocol) on Windows 11 + WSL 2 + Kali Linux.
 
@@ -20,6 +20,19 @@ This project provides a fully-configured MCP server that integrates professional
 Model Context Protocol (MCP) allows Claude to interact with external tools and systems. This server wraps security testing tools in an MCP interface, giving Claude the ability to run real pentesting commands on your behalf.
 
 ---
+
+## What's New in v1.2.0
+
+Security release. **Rebuild the container** to get it: `docker-compose build --pull && docker-compose up -d`.
+
+- **Metasploit options can no longer run code** — an option value containing template markup was evaluated by Metasploit as it loaded the generated script, which bypassed the scope file and the `auxiliary/*`/`post/*` limit. Option values are now limited to printable ASCII without `<` or `>`, `file:` values are refused, and the rest is quoted.
+- **Metasploit scope check covers every host option** — not only `RHOSTS`, also `DHOST`, `VHOST`, `DOMAIN` and others. With a scope file, an option the server doesn't know is refused; allow it by name under `msf_options` in the scope file.
+- **Read-only by default** — Claude only gets the scan history and Searchsploit until you set `MCP_READ_ONLY=0` in `.env` and run `docker-compose up -d`. Tools now also tell Claude whether they only read or can do damage.
+- **Wordlists only from wordlist folders** — Hydra, Dirb, John and Metasploit refuse any other file. Put your own lists in `./wordlists` and use them as `/usr/share/wordlists/custom/<file>`.
+- **The container no longer starts by itself** — after a reboot, or once stopped, run `docker-compose up -d`. See [Stop or remove the server](docs/INSTALLATION.md#stop-or-remove-the-server).
+- An IP range such as `10.0.0.1-254` must now be in scope in full, not only at both ends.
+
+If something that worked before is now refused, see [Troubleshooting](docs/INSTALLATION.md#a-tool-is-missing-or-refuses-a-call-after-updating-to-v120).
 
 ## What's New in v1.1.0
 
@@ -182,7 +195,7 @@ Add this to your MCP servers:
 
 ### 7. Start Scanning!
 
-Ask Claude:
+The server starts read-only. To let Claude scan, set `MCP_READ_ONLY=0` in `.env`, add your targets to the [scope file](docs/INSTALLATION.md#choose-what-claude-may-do), and run `docker-compose up -d`. Restart Claude Desktop, then ask Claude:
 - "Run an nmap scan on 192.168.1.1"
 - "Scan my network 192.168.1.0/24 for web servers"
 - "Check if example.com has any web vulnerabilities with Nikto"
@@ -248,7 +261,8 @@ You must:
 ### 🛡️ Security Features
 
 - **Fail-Closed Scope Enforcement** - Every target/URL is checked against a JSON allowlist (`MCP_SCOPE_FILE`) before a tool runs. With no scope file the server refuses to start unless you explicitly set `MCP_SCOPE_MODE=audit`. CIDRs and ranges are matched by containment.
-- **Argument-Injection Hardening** - All inputs are built into `argv` lists (never a shell); leading-dash tokens are rejected and `nmap` scan/timing flags are allowlisted, so a target/param can't smuggle a `--script`/`-oN` flag.
+- **Read-Only by Default** - Only the scan history and Searchsploit are offered until you set `MCP_READ_ONLY=0`.
+- **Argument-Injection Hardening** - All inputs are built into `argv` lists (never a shell); leading-dash tokens are rejected and `nmap` scan/timing flags are allowlisted, so a target/param can't smuggle a `--script`/`-oN` flag. Metasploit option values can't contain template markup or `file:` references, and wordlists must come from a wordlist folder.
 - **Secret Redaction** - The WPScan API token and URL credentials are redacted before scan commands are written to `scans.db`.
 - **WPScan Verifies TLS by Default** - WPScan checks certificates unless a scan passes `insecure_tls=true` for a self-signed lab target. That bypass also covers WPScan's own API calls, so with it the `WPSCAN_API_TOKEN` token is sent only if the scan passes `api_token` explicitly.
 - **Restrictive Artifacts** - Results dir is `0700`; hash files, Metasploit RC files, and `scans.db` are `0600`.
@@ -267,6 +281,8 @@ claude-security-tools/
 ├── docker-compose.yml         # Container orchestration
 ├── setup.sh                   # Automated setup script
 ├── .env.template             # Environment variables template
+├── scope.example.json         # Default list of allowed targets
+├── tests/                     # Tests (no scan tool runs)
 ├── LICENSE                    # MIT License
 ├── README.md                  # This file
 ├── data/                     # Persistent data (created by setup)
