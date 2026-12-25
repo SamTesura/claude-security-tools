@@ -26,8 +26,8 @@ Model Context Protocol (MCP) allows Claude to interact with external tools and s
 Security release. **Rebuild the container** to get it: `git pull && docker-compose build --pull && docker-compose up -d`.
 
 - **Metasploit options can no longer run code** — an option value containing template markup was evaluated by Metasploit as it loaded the generated script, which bypassed the scope file and the `auxiliary/*`/`post/*` limit. Option values are now limited to printable ASCII without `<` or `>`, `file:` values are refused, numbers and switches must look like one, and the rest is quoted.
-- **Metasploit scope check covers more than `RHOSTS`** — `DHOST`, `VHOST`, `DOMAIN` and other host options are checked too, and an option the server doesn't know is refused. With a scope file, scanners need `RHOSTS`, and other auxiliary modules, and scanners known to ignore `RHOSTS`, are refused. Allow more by name under `msf_options` and `msf_modules` in the scope file.
-- **Only real Metasploit module names** — old names and search words, which could select an exploit, are refused.
+- **Metasploit scope check covers more than `RHOSTS`** — `DHOST`, `VHOST`, `DOMAIN` and other host options are checked too, and an option the server doesn't know is refused. Allow more by name under `msf_options` in the scope file.
+- **Only known Metasploit modules** — about 40 common scanners work out of the box. Other modules can broadcast, call outside services or touch local files whatever `RHOSTS` says, so they are refused until you list them under `msf_modules` in the scope file. Old names and search words, which could select an exploit, are always refused.
 - **Read-only by default** — Claude only gets the scan history and Searchsploit until you set `MCP_READ_ONLY=0` in `.env` and run `docker-compose up -d`. Tools now also tell Claude whether they only read or can do damage.
 - **Wordlists only from wordlist folders** — Hydra, Dirb, John and Metasploit refuse any other file. Put your own lists in `./wordlists` and use them as `/usr/share/wordlists/custom/<file>`.
 - **The container no longer starts by itself** — after a reboot, or once stopped, run `docker-compose up -d`. See [Stop or remove the server](docs/INSTALLATION.md#stop-or-remove-the-server).
@@ -197,7 +197,7 @@ Add this to your MCP servers:
 
 ### 7. Start Scanning!
 
-The server starts read-only. To let Claude scan, set `MCP_READ_ONLY=0` in `.env`, add your targets to the [scope file](docs/INSTALLATION.md#choose-what-claude-may-do), and run `docker-compose up -d`. Restart Claude Desktop, then ask Claude:
+The server starts read-only. To let Claude scan, set `MCP_READ_ONLY=0` in `.env`, add your targets to the [scope file](docs/INSTALLATION.md#choose-what-claude-may-do), and run `docker-compose build && docker-compose up -d`. Restart Claude Desktop, then ask Claude:
 - "Run an nmap scan on 192.168.1.1"
 - "Scan my network 192.168.1.0/24 for web servers"
 - "Check if example.com has any web vulnerabilities with Nikto"

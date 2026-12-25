@@ -189,7 +189,7 @@ To let Claude scan:
 
 Set it back to `1` the same way when you're done.
 
-With a scope file, Metasploit is limited to `auxiliary/scanner/*` modules with `RHOSTS` set, and `post/*`. Scanners known to ignore `RHOSTS` are refused too, but that list is kept by hand and can miss a new one. You can allow other modules under `msf_modules` and other options under `msf_options`, but the scope file can't limit what those reach, so read each call before you approve it.
+Metasploit is limited to about 40 common scanners (`_MSF_MODULES` in `mcp_security_server.py`) with `RHOSTS` set. You can allow other modules under `msf_modules` and other options under `msf_options` in the scope file. The server can't limit what those reach or which files they touch, so read each call before you approve it.
 
 ---
 
@@ -242,7 +242,7 @@ The container no longer starts by itself. Run `docker-compose up -d`, then resta
 |---|---|---|
 | Only `get_scan_history` and `searchsploit_lookup` are listed | Read-only mode is on | Set `MCP_READ_ONLY=0` in `.env`, run `docker-compose up -d`, restart Claude Desktop |
 | `Option '...' is not on the list of options known to be safe` | Metasploit options are checked by name | If the option can't name a target, a local file or a command, add it under `msf_options` in the scope file |
-| `Module '...' may act on something other than RHOSTS` | The scope file can't limit such a module | If you accept that, add its full name under `msf_modules` in the scope file |
+| `Module '...' is not on the list of modules known to act only on RHOSTS` | The scope check can't limit an unknown module | If you accept that, add its full name under `msf_modules` in the scope file |
 | `No module named '...'` | Only full names of installed modules work, not old names or search words | Look the name up with `search` in `msfconsole` |
 | `Target '...' not in scope` for `DOMAIN` or `VHOST` | Those name a host or domain too | Add the name under `hosts` in the scope file |
 | `only printable ASCII without < or > is allowed` | Such a value could run code in Metasploit | Run that module by hand in `msfconsole` |
