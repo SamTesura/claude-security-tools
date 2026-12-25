@@ -189,7 +189,7 @@ To let Claude scan:
 
 Set it back to `1` the same way when you're done.
 
-With a scope file, Metasploit is limited to `auxiliary/scanner/*` modules with `RHOSTS` set, and `post/*`. You can allow other modules under `msf_modules` and other options under `msf_options`, but the scope file can't limit what those reach, so read each call before you approve it.
+With a scope file, Metasploit is limited to `auxiliary/scanner/*` modules with `RHOSTS` set, and `post/*`. Scanners known to ignore `RHOSTS` are refused too, but that list is kept by hand and can miss a new one. You can allow other modules under `msf_modules` and other options under `msf_options`, but the scope file can't limit what those reach, so read each call before you approve it.
 
 ---
 
@@ -246,6 +246,8 @@ The container no longer starts by itself. Run `docker-compose up -d`, then resta
 | `No module named '...'` | Only full names of installed modules work, not old names or search words | Look the name up with `search` in `msfconsole` |
 | `Target '...' not in scope` for `DOMAIN` or `VHOST` | Those name a host or domain too | Add the name under `hosts` in the scope file |
 | `only printable ASCII without < or > is allowed` | Such a value could run code in Metasploit | Run that module by hand in `msfconsole` |
+| `option ...: '...' is not a valid value` | Numbers and switches must look like one (`RPORT` takes one number, `SSL` true or false) | Correct the value |
+| SQLmap only tests a redirect page | It stays on the host you named, even if the site redirects from `example.com` to `www.example.com` | Scan the final address directly |
 | `wordlist must be an existing file in ...` | Wordlists only come from the wordlist folders | Put the file in `./wordlists` and use `/usr/share/wordlists/custom/<file>` |
 | `rockyou.txt` is refused | Kali ships it compressed as `rockyou.txt.gz` | Let `setup.sh` download it, then use `/usr/share/wordlists/custom/rockyou.txt` (John's default) |
 | `MCP_READ_ONLY must be 1 or 0` in Claude Desktop's MCP log | The value in `.env` is something else | Use `1` or `0` |

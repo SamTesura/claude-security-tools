@@ -25,8 +25,8 @@ Model Context Protocol (MCP) allows Claude to interact with external tools and s
 
 Security release. **Rebuild the container** to get it: `git pull && docker-compose build --pull && docker-compose up -d`.
 
-- **Metasploit options can no longer run code** — an option value containing template markup was evaluated by Metasploit as it loaded the generated script, which bypassed the scope file and the `auxiliary/*`/`post/*` limit. Option values are now limited to printable ASCII without `<` or `>`, `file:` values are refused, and the rest is quoted.
-- **Metasploit scope check covers more than `RHOSTS`** — `DHOST`, `VHOST`, `DOMAIN` and other host options are checked too, and an option the server doesn't know is refused. With a scope file, scanners need `RHOSTS`, and other auxiliary modules are refused. Allow more by name under `msf_options` and `msf_modules` in the scope file.
+- **Metasploit options can no longer run code** — an option value containing template markup was evaluated by Metasploit as it loaded the generated script, which bypassed the scope file and the `auxiliary/*`/`post/*` limit. Option values are now limited to printable ASCII without `<` or `>`, `file:` values are refused, numbers and switches must look like one, and the rest is quoted.
+- **Metasploit scope check covers more than `RHOSTS`** — `DHOST`, `VHOST`, `DOMAIN` and other host options are checked too, and an option the server doesn't know is refused. With a scope file, scanners need `RHOSTS`, and other auxiliary modules, and scanners known to ignore `RHOSTS`, are refused. Allow more by name under `msf_options` and `msf_modules` in the scope file.
 - **Only real Metasploit module names** — old names and search words, which could select an exploit, are refused.
 - **Read-only by default** — Claude only gets the scan history and Searchsploit until you set `MCP_READ_ONLY=0` in `.env` and run `docker-compose up -d`. Tools now also tell Claude whether they only read or can do damage.
 - **Wordlists only from wordlist folders** — Hydra, Dirb, John and Metasploit refuse any other file. Put your own lists in `./wordlists` and use them as `/usr/share/wordlists/custom/<file>`.
