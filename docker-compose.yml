@@ -26,6 +26,11 @@ services:
       - RESULTS_PATH=/data/results
       - WPSCAN_API_TOKEN=${WPSCAN_API_TOKEN:-}
       - MCP_SCOPE_FILE=/etc/mcp/scope.json
+      # 1 (default): only scan history and the offline Exploit-DB search are
+      # offered. Set MCP_READ_ONLY=0 in .env to turn the scanning tools on.
+      - MCP_READ_ONLY=${MCP_READ_ONLY:-1}
+      # Folders wordlists may come from; empty means the server's defaults.
+      - MCP_WORDLIST_DIRS=${MCP_WORDLIST_DIRS:-}
 
     volumes:
       - ./data:/data
@@ -52,7 +57,10 @@ services:
           cpus: '1.0'
           memory: 2G
     
-    restart: unless-stopped
+    # Never restarts by itself: a root container with attack tools should run
+    # only while you use it. Start it with `docker-compose up -d` (also after a
+    # reboot) and stop it with `docker-compose down`.
+    restart: "no"
 
     # No healthcheck: the MCP server is a stdio process launched on demand via
     # `docker exec`, not a persistent listener, so there is nothing meaningful to

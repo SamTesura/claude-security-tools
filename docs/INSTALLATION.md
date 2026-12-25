@@ -177,9 +177,25 @@ Add:
 
 ---
 
+## Choose what Claude may do
+
+The server starts **read-only**: Claude can read the scan history and search the offline Exploit-DB, nothing else.
+
+To let Claude scan:
+
+1. List your authorized targets in a scope file. Either edit `scope.example.json` and rebuild (`docker-compose build`), or put a `scope.json` in a folder of its own and mount that folder on `/etc/mcp` (see the comment in `docker-compose.yml`).
+2. Set `MCP_READ_ONLY=0` in `.env`.
+3. Run `docker-compose up -d`, then restart Claude Desktop.
+
+Set it back to `1` the same way when you're done.
+
+Metasploit is limited to about 40 common scanners (`_MSF_MODULES` in `mcp_security_server.py`) with `RHOSTS` set. You can allow other modules under `msf_modules` and other options under `msf_options` in the scope file. The server can't limit what those reach or which files they touch, so read each call before you approve it.
+
+---
+
 ## Verification
 
-Ask Claude:
+With scanning turned on, ask Claude:
 ```
 Can you run a ping scan on 127.0.0.1 using nmap?
 ```
@@ -213,6 +229,53 @@ docker-compose build --pull --no-cache
 2. Check config path
 3. Restart Claude Desktop
 4. Check logs: `docker-compose logs -f`
+
+---
+
+### Claude Can't Connect After a Reboot
+
+The container no longer starts by itself. Run `docker-compose up -d`, then restart Claude Desktop.
+
+### A Tool Is Missing or Refuses a Call After Updating to v1.2.0
+
+| What you see | Why | What to do |
+|---|---|---|
+| Only `get_scan_history` and `searchsploit_lookup` are listed | Read-only mode is on | Set `MCP_READ_ONLY=0` in `.env`, run `docker-compose up -d`, restart Claude Desktop |
+| `Option '...' is not on the list of options known to be safe` | Metasploit options are checked by name | If the option can't name a target, a local file or a command, add it under `msf_options` in the scope file |
+| `Module '...' is not on the list of modules known to act only on RHOSTS` | The scope check can't limit an unknown module | If you accept that, add its full name under `msf_modules` in the scope file |
+| `No module named '...'` | Only full names of installed modules work, not old names or search words | Look the name up with `search` in `msfconsole` |
+| `Target '...' not in scope` for `DOMAIN` or `VHOST` | Those name a host or domain too | Add the name under `hosts` in the scope file |
+| `only printable ASCII without < or > is allowed` | Such a value could run code in Metasploit | Run that module by hand in `msfconsole` |
+| `option ...: '...' is not a valid value` | Numbers and switches must look like one (`RPORT` takes one number, `SSL` true or false) | Correct the value |
+| SQLmap only tests a redirect page | It stays on the host you named, even if the site redirects from `example.com` to `www.example.com` | Scan the final address directly |
+| `wordlist must be an existing file in ...` | Wordlists only come from the wordlist folders | Put the file in `./wordlists` and use `/usr/share/wordlists/custom/<file>` |
+| `rockyou.txt` is refused | Kali ships it compressed as `rockyou.txt.gz` | Let `setup.sh` download it, then use `/usr/share/wordlists/custom/rockyou.txt` (John's default) |
+| `MCP_READ_ONLY must be 1 or 0` in Claude Desktop's MCP log | The value in `.env` is something else | Use `1` or `0` |
+
+After editing `scope.example.json`, rebuild with `docker-compose build && docker-compose up -d`. To check which version is running: `docker-compose exec mcp-security grep __version__ /root/mcp_security_server.py`
+
+---
+
+## Stop or Remove the Server
+
+Removing the entry from Claude Desktop's config only cuts Claude's connection. The container keeps running as root, with host networking, until you stop it.
+
+**Stop it** (start again with `docker-compose up -d`):
+
+```bash
+cd ~/claude-security-tools
+docker-compose down
+docker ps --filter name=mcp-security-server   # should list nothing
+```
+
+Scan history and results in `data/` stay. John's list of cracked passwords and Metasploit's loot live inside the container, so `down` deletes them, and so does an `up -d` after a rebuild or a changed setting. Use `docker-compose stop` and `docker-compose start` to keep them.
+
+**Remove it completely:**
+
+1. Delete the `security-testing` entry from `claude_desktop_config.json` and restart Claude Desktop.
+2. Run `docker-compose down --rmi local --volumes`. It removes the container and the image.
+3. If you used a WPScan API token, revoke it in your WPScan account, then delete `.env`.
+4. Scan results stay in `data/`. They can hold sensitive findings and the hashes and passwords you used, so delete the folder once you no longer need it.
 
 ---
 

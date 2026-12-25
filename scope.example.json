@@ -1,5 +1,5 @@
 {
-  "_comment": "MINIMAL PLACEHOLDER SCOPE. Any target/URL not matched here is rejected before the tool runs. This ships intentionally tight (loopback + the public Acunetix test site only). ADD ONLY networks/hosts you are AUTHORIZED to test — e.g. your lab CIDR (192.168.x.0/24). Do NOT re-add whole RFC1918 ranges unless you truly own them. Point MCP_SCOPE_HOST_FILE at an out-of-tree file for your real engagement scope.",
+  "_comment": "MINIMAL PLACEHOLDER SCOPE. Any target/URL not matched here is rejected before the tool runs. This ships intentionally tight (loopback + the public Acunetix test site only). ADD ONLY networks/hosts you are AUTHORIZED to test — e.g. your lab CIDR (192.168.x.0/24). Do NOT re-add whole RFC1918 ranges unless you truly own them. For a real engagement, keep the scope in a folder outside the repo and mount it on /etc/mcp (see docker-compose.yml).",
   "cidrs": [
     "127.0.0.0/8"
   ],
@@ -10,5 +10,9 @@
   "url_patterns": [
     "^https?://localhost(:[0-9]+)?(/.*)?$",
     "^https?://testphp\\.vulnweb\\.com(/.*)?$"
-  ]
+  ],
+  "_msf_options_comment": "Extra Metasploit option names to accept. Only add an option that cannot name a target, a local file or a command: its value is not checked against this file.",
+  "msf_options": [],
+  "_msf_modules_comment": "Full names of Metasploit modules to accept besides the common scanners built into the server. Such a module may act on something other than RHOSTS, so this file cannot limit what it reaches.",
+  "msf_modules": []
 }

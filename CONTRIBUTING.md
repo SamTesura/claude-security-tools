@@ -52,6 +52,10 @@ git checkout -b feature/your-feature
 docker-compose build --no-cache
 docker-compose up -d
 
+# Run the tests (they stub every scan tool)
+pip install "mcp<2" pytest
+python -m pytest tests
+
 # Commit and push
 git add .
 git commit -m "Add: your feature description"
