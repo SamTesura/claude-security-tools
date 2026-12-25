@@ -4,6 +4,7 @@ MCP Security Testing Server
 Educational pentesting tools wrapped in MCP interface.
 
 Runs the underlying binaries as root inside the Kali container. Hardened:
+- read-only unless explicitly opted out (MCP_READ_ONLY=0 adds the scanning tools)
 - fail-closed scope enforcement (no allow-all unless explicitly opted in)
 - strict argv construction (no attacker-controlled flags)
 - bounded, lenient-decoded subprocess output with process-group cleanup
@@ -14,6 +15,7 @@ Runs the underlying binaries as root inside the Kali container. Hardened:
 import subprocess
 import re
 import json
+import shlex
 import sqlite3
 import os
 import sys
@@ -28,13 +30,55 @@ from urllib.parse import urlparse
 
 import anyio
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 # Restrictive default file mode for everything this process creates.
 os.umask(0o077)
 
+def _env_flag(name: str, default: bool) -> bool:
+    """Read an on/off environment variable; refuse to guess at anything else."""
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise RuntimeError(f"{name} must be 1 or 0, got {raw!r}")
+
+# Read-only by default: only the tools that look things up are offered to the
+# client. The tools that touch a target or run a cracker are not registered at
+# all until the operator sets MCP_READ_ONLY=0.
+READ_ONLY = _env_flag("MCP_READ_ONLY", True)
+
 # Initialize FastMCP server
-__version__ = "1.1.0"
-mcp = FastMCP("security-testing")
+__version__ = "1.2.0"
+mcp = FastMCP(
+    "security-testing",
+    instructions=(
+        "Read-only mode: only scan history and the offline Exploit-DB search are "
+        "available. The operator can turn the scanning tools on with "
+        "MCP_READ_ONLY=0 in the server's .env file, then docker-compose up -d."
+        if READ_ONLY else
+        "Scanning tools are on. Use them only against targets the operator is "
+        "authorized to test; targets outside the scope file are refused."
+    ),
+)
+if READ_ONLY:
+    print("[security-mcp] read-only mode: scanning tools are off (MCP_READ_ONLY=0 turns them on)",
+          file=sys.stderr)
+
+# Hints a client can use to decide which calls to confirm with the user.
+_LOOKUP = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+_SCAN = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
+_ATTACK = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+_OFFLINE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+
+def active_tool(annotations: ToolAnnotations):
+    """Register a tool that acts on something, unless the server is read-only."""
+    def register(fn):
+        return fn if READ_ONLY else mcp.tool(annotations=annotations)(fn)
+    return register
 
 # Configuration
 DB_PATH = os.getenv("SCAN_DB_PATH", "/data/scans.db")
@@ -44,6 +88,15 @@ SCOPE_FILE = os.getenv("MCP_SCOPE_FILE")
 # written to disk. Prevents a chatty tool from blowing the client context or
 # filling the bind mount. Override with MAX_OUTPUT_BYTES.
 MAX_OUTPUT_BYTES = int(os.getenv("MAX_OUTPUT_BYTES", str(2 * 1024 * 1024)))
+# Folders a wordlist may come from (colon-separated). Hydra, Dirb and Metasploit
+# send every line of a wordlist to the target, so any other file is refused.
+WORDLIST_DIRS = [
+    os.path.normpath(d) for d in (
+        os.getenv("MCP_WORDLIST_DIRS")
+        or "/usr/share/wordlists:/usr/share/dirb/wordlists:"
+           "/usr/share/metasploit-framework/data/wordlists"
+    ).split(":") if d
+]
 
 # Cap concurrent external processes so N offloaded scans do not each buffer
 # full output into memory at once.
@@ -80,6 +133,7 @@ def _load_scope():
         "cidrs": [ipaddress.ip_network(c, strict=False) for c in data.get("cidrs", [])],
         "hosts": set(data.get("hosts", [])),
         "url_patterns": [re.compile(p) for p in data.get("url_patterns", [])],
+        "msf_options": {o.upper() for o in data.get("msf_options", [])},
     }
     print(
         f"[security-mcp] scope ENFORCED from {SCOPE_FILE}: "
@@ -123,14 +177,14 @@ def enforce_scope_target(target: str) -> None:
         if _network_in_scope(net):
             return
         raise PermissionError(f"Target {target!r} not in scope. Add it to MCP_SCOPE_FILE.")
-    # Hyphen range (e.g. 192.168.1.1-254) — check both endpoints are in scope.
+    # Hyphen range (e.g. 192.168.1.1-254) — every address in it must be in scope.
     m = re.fullmatch(r'(\d+\.\d+\.\d+\.\d+)-(\d+)', target)
     if m:
         base, last = m.group(1), m.group(2)
         try:
             start = ipaddress.ip_address(base)
             end = ipaddress.ip_address('.'.join(base.split('.')[:3] + [last]))
-            if _ip_in_scope(start) and _ip_in_scope(end):
+            if all(_network_in_scope(n) for n in ipaddress.summarize_address_range(start, end)):
                 return
         except ValueError:
             pass
@@ -240,6 +294,22 @@ def sanitize_path(p: str) -> str:
     if p.startswith('-'):
         raise ValueError("Path cannot start with dash")
     return p
+
+def sanitize_wordlist(p: str) -> str:
+    """Accept only an existing file inside one of WORDLIST_DIRS.
+
+    Links inside those folders are followed: Kali's package and the operator put
+    them there, and no tool here can write to them.
+    """
+    path = os.path.normpath(sanitize_path(p))
+    # Dirb reads a comma as a separator between several wordlists.
+    inside = "," not in path and any(path.startswith(d + os.sep) for d in WORDLIST_DIRS)
+    if not inside or not os.path.isfile(path):
+        raise ValueError(
+            f"wordlist must be an existing file in {', '.join(WORDLIST_DIRS)} "
+            "(put your own lists in ./wordlists; see MCP_WORDLIST_DIRS)"
+        )
+    return path
 
 # Flags whose following argv token is a secret and must never be persisted/logged.
 _SECRET_FLAGS = {"--api-token", "--password", "--pass", "-p"}
@@ -386,7 +456,7 @@ def parse_nmap_output(output: str) -> Dict:
 _NMAP_SCAN_TYPES = {"sS", "sT", "sU", "sN", "sF", "sX", "sA", "sW", "sM", "sY", "sZ"}
 
 # NMAP Tools
-@mcp.tool()
+@active_tool(_SCAN)
 async def nmap_basic(target: str, ports: str = "1-1000") -> str:
     """
     Basic Nmap scan with stealth SYN scan
@@ -426,7 +496,7 @@ Ports: {ports}
         log_scan("nmap_basic", target, redact_cmd(cmd), "failed")
         return f"❌ Scan failed: {result['stderr']}"
 
-@mcp.tool()
+@active_tool(_SCAN)
 async def nmap_advanced(
     target: str,
     scan_type: str = "sS",
@@ -493,7 +563,7 @@ Configuration: {scan_type} scan, T{timing} timing
         log_scan("nmap_advanced", target, redact_cmd(cmd), "failed")
         return f"❌ Scan failed: {result['stderr']}"
 
-@mcp.tool()
+@mcp.tool(annotations=_LOOKUP)
 def get_scan_history(limit: int = 20, tool: Optional[str] = None) -> str:
     """
     Retrieve scan history from database
@@ -539,7 +609,7 @@ Result File: {row[6] or 'N/A'}
     return output
 
 # NIKTO
-@mcp.tool()
+@active_tool(_SCAN)
 async def nikto_scan(target: str, port: int = 80, ssl: bool = False, tuning: Optional[str] = None) -> str:
     """
     Nikto web server vulnerability scan.
@@ -568,7 +638,7 @@ async def nikto_scan(target: str, port: int = 80, ssl: bool = False, tuning: Opt
     return f"{status} Nikto Scan Complete\nTarget: {target}:{port}\n\n{result['stdout']}\n\n💾 Saved to: {rf}"
 
 # SQLMAP
-@mcp.tool()
+@active_tool(_ATTACK)
 async def sqlmap_scan(
     url: str,
     level: int = 1,
@@ -621,7 +691,7 @@ async def sqlmap_scan(
     return f"{s} SQLmap Complete\nURL: {url}\nLevel: {level}  Risk: {risk}  Technique: {technique}\n\n{result['stdout'][-8000:]}\n\n💾 Saved to: {rf}"
 
 # WPSCAN
-@mcp.tool()
+@active_tool(_SCAN)
 async def wpscan_scan(url: str, enumerate: str = "vp,vt,u1-10", api_token: Optional[str] = None,
                       insecure_tls: bool = False) -> str:
     """
@@ -658,19 +728,19 @@ async def wpscan_scan(url: str, enumerate: str = "vp,vt,u1-10", api_token: Optio
     return f"{s} WPScan Complete\nURL: {url}\n\n{result['stdout'][-8000:]}\n\n💾 Saved to: {rf}"
 
 # DIRB
-@mcp.tool()
+@active_tool(_SCAN)
 async def dirb_scan(url: str, wordlist: str = "/usr/share/wordlists/dirb/common.txt", extensions: str = "") -> str:
     """
     Dirb directory/file brute force.
 
     Args:
         url: Target base URL (must end with /)
-        wordlist: Path to wordlist (default common.txt)
+        wordlist: Wordlist in one of the allowed wordlist folders (default common.txt)
         extensions: csv extensions to append (e.g. "php,html,bak")
     """
     url = sanitize_url(url)
     enforce_scope_url(url)
-    wordlist = sanitize_path(wordlist)
+    wordlist = sanitize_wordlist(wordlist)
     cmd = ["dirb", url, wordlist, "-S", "-r"]
     if extensions:
         if not re.fullmatch(r'[a-zA-Z0-9,]+', extensions):
@@ -684,7 +754,7 @@ async def dirb_scan(url: str, wordlist: str = "/usr/share/wordlists/dirb/common.
     return f"{s} Dirb Complete\nURL: {url}\n\n{result['stdout'][-8000:]}\n\n💾 Saved to: {rf}"
 
 # SEARCHSPLOIT
-@mcp.tool()
+@mcp.tool(annotations=_LOOKUP)
 async def searchsploit_lookup(query: str, json_output: bool = True, exact: bool = False) -> str:
     """
     Searchsploit Exploit-DB query (offline local DB).
@@ -713,7 +783,7 @@ async def searchsploit_lookup(query: str, json_output: bool = True, exact: bool 
     return f"{s} Searchsploit\nQuery: {query}\n\n{result['stdout']}"
 
 # HYDRA
-@mcp.tool()
+@active_tool(_ATTACK)
 async def hydra_bruteforce(
     target: str,
     service: str,
@@ -729,8 +799,8 @@ async def hydra_bruteforce(
     Args:
         target: IP or hostname
         service: ssh, ftp, http-post-form, smb, rdp, etc.
-        userlist: Path to user list file
-        passlist: Path to password list file
+        userlist: User list file in one of the allowed wordlist folders
+        passlist: Password list file in one of the allowed wordlist folders
         port: Override default port
         tasks: Parallel tasks 1-16
         stop_on_success: Exit on first valid credential
@@ -739,8 +809,8 @@ async def hydra_bruteforce(
     enforce_scope_target(target)
     if not re.fullmatch(r'[a-z0-9\-]+', service):
         raise ValueError("service must be lowercase alnum+dash")
-    userlist = sanitize_path(userlist)
-    passlist = sanitize_path(passlist)
+    userlist = sanitize_wordlist(userlist)
+    passlist = sanitize_wordlist(passlist)
     if not (1 <= tasks <= 16):
         raise ValueError("tasks must be 1-16")
     cmd = ["hydra", "-L", userlist, "-P", passlist, "-t", str(tasks), "-I"]
@@ -758,7 +828,7 @@ async def hydra_bruteforce(
     return f"{s} Hydra Complete\nTarget: {target}/{service}\n\n{result['stdout']}\n\n💾 Saved to: {rf}"
 
 # JOHN THE RIPPER
-@mcp.tool()
+@active_tool(_OFFLINE)
 async def john_crack(
     hash_content: str,
     hash_format: Optional[str] = None,
@@ -772,7 +842,7 @@ async def john_crack(
     Args:
         hash_content: Raw hash text (one per line). Written to a temp file.
         hash_format: --format= name (e.g. nt, sha512crypt, NT, raw-md5)
-        wordlist: Path to wordlist (default rockyou.txt)
+        wordlist: Wordlist in one of the allowed wordlist folders (default rockyou.txt)
         show: Run --show to display already-cracked passwords
         max_runtime: Wall-clock limit seconds (max 1800)
     """
@@ -782,9 +852,10 @@ async def john_crack(
         raise ValueError("hash_content contains control characters")
     if not (60 <= max_runtime <= 1800):
         raise ValueError("max_runtime must be 60-1800")
+    if not show:
+        wordlist = sanitize_wordlist(wordlist)
     hash_path = os.path.join(RESULTS_PATH, _unique_name("john_hashes", "input"))
     _write_private(hash_path, hash_content)
-    wordlist = sanitize_path(wordlist)
     cmd = ["john"]
     if hash_format:
         if not re.fullmatch(r'[a-zA-Z0-9\-]+', hash_format):
@@ -801,16 +872,64 @@ async def john_crack(
     return f"{s} John Complete\nHashes: {hash_path}\n\n{result['stdout']}\n{result['stderr']}"
 
 # METASPLOIT
-@mcp.tool()
-async def msfconsole_run(module: str, options: Dict[str, str], action: str = "run") -> str:
-    """
-    Run a Metasploit module non-interactively via RC file.
+# Options that name a host. Their values go through the scope check.
+_MSF_TARGET_OPTIONS = {
+    "RHOSTS", "RHOST", "RHOSTNAME", "VHOST", "DHOST", "DOMAIN", "NS",
+    "DOMAINCONTROLLERRHOST",
+}
+# Options that name a wordlist file inside the container.
+_MSF_WORDLIST_OPTIONS = {"USER_FILE", "PASS_FILE", "USERPASS_FILE", "WORDLIST", "DICTIONARY"}
+# Common options known not to name a host or a local file. With a scope file, an
+# option in none of these sets is refused, since it could carry a target past the
+# scope check; the operator can allow more names under "msf_options" in that file.
+_MSF_PLAIN_OPTIONS = {
+    "RPORT", "PORTS", "THREADS", "TIMEOUT", "CONNECTTIMEOUT", "CONCURRENCY", "DELAY",
+    "JITTER", "RETRIES", "BATCHSIZE", "SSL", "SSLVERSION", "VERBOSE", "SHOWPROGRESS",
+    "TARGETURI", "URI", "PATH", "METHOD", "USERAGENT", "HTTPUSERNAME", "HTTPPASSWORD",
+    "USERNAME", "PASSWORD", "BLANK_PASSWORDS", "USER_AS_PASS", "STOP_ON_SUCCESS",
+    "BRUTEFORCE_SPEED", "SMBUSER", "SMBPASS", "SMBDOMAIN", "SMBSHARE", "SHARE",
+    "DATABASE", "COMMUNITY", "VERSION", "ACTION", "SESSION",
+}
 
-    Args:
-        module: Module path (e.g. 'auxiliary/scanner/ssh/ssh_version')
-        options: Dict of option name → value
-        action: 'run', 'check', or 'exploit'
-    """
+def _msf_set_line(name: str, value: str) -> str:
+    """Validate one module option and render it as a `set` line for the script."""
+    if not re.fullmatch(r'[A-Za-z0-9_]+', name):
+        raise ValueError(f"option name invalid: {name}")
+    # Metasploit evaluates template markup in a script file before it runs any
+    # line, so a value must never be able to open a tag. Printable ASCII only,
+    # which also keeps it on its own line.
+    if not re.fullmatch(r'[\x20-\x7e]*', value) or re.search(r'[<>]', value):
+        raise ValueError(f"option {name}: only printable ASCII without < or > is allowed")
+    # "file:" makes Metasploit read a file from the container into the option.
+    if re.match(r'\s*file:', value, re.IGNORECASE):
+        raise ValueError(f"option {name}: file: values are not allowed via MCP")
+
+    key = name.upper()
+    if key in _MSF_TARGET_OPTIONS:
+        targets = [t for t in re.split(r'[,\s]+', value) if t]
+        for target in targets:
+            # No quotes or backslashes: Metasploit would strip them and see
+            # another target than the one checked here.
+            if not re.fullmatch(r'[A-Za-z0-9.\-:/_%\[\]@?=&~+]+', target) or "file:" in target.lower():
+                raise ValueError(f"option {name}: invalid target {target!r}")
+            enforce_scope_target(target)
+        return f"set {name} {' '.join(targets)}"
+    if key in _MSF_WORDLIST_OPTIONS:
+        value = sanitize_wordlist(value)
+    elif (
+        _SCOPE["mode"] == "enforce"
+        and key not in _MSF_PLAIN_OPTIONS
+        and key not in _SCOPE["msf_options"]
+    ):
+        raise PermissionError(
+            f"Option {name!r} is not on the list of options known to be safe for the scope "
+            'check. If it cannot name a target, add it under "msf_options" in MCP_SCOPE_FILE.'
+        )
+    # Quoted, so Metasploit sets exactly the value checked above.
+    return f"set {name} {shlex.quote(value)}"
+
+def build_msf_script(module: str, options: Dict[str, str], action: str) -> str:
+    """Render a validated Metasploit script; every line is built from checked parts."""
     # Hard restriction: only auxiliary/* and post/* modules are reachable via MCP.
     # exploit/* launches must stay in human-driven msfconsole.
     if not re.fullmatch(r'(auxiliary|post)/[a-zA-Z0-9_/\-]+', module):
@@ -820,28 +939,26 @@ async def msfconsole_run(module: str, options: Dict[str, str], action: str = "ru
         )
     if action not in ("run", "check"):
         raise ValueError("action must be run|check (exploit is blocked by module restriction)")
-    rc_lines = [f"use {module}"]
-    for k, v in options.items():
-        if not re.fullmatch(r'[A-Za-z0-9_]+', k):
-            raise ValueError(f"option name invalid: {k}")
-        sval = str(v)
-        if '\n' in sval or '\r' in sval:
-            raise ValueError("option values cannot contain newlines")
-        if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', sval):
-            raise ValueError(f"option value contains control chars: {k}")
-        # If the option is a host target, enforce scope on it.
-        if k.upper() in ("RHOSTS", "RHOST"):
-            for tok in re.split(r'[,\s]+', sval):
-                tok = tok.strip()
-                if not tok:
-                    continue
-                if tok.startswith("file:") or "*" in tok:
-                    raise ValueError("file:/wildcard RHOSTS not allowed via MCP")
-                enforce_scope_target(tok)
-        rc_lines.append(f"set {k} {sval}")
-    rc_lines += [action, "exit"]
+    lines = [f"use {module}"]
+    lines += [_msf_set_line(name, str(value)) for name, value in options.items()]
+    lines += [action, "exit"]
+    return "\n".join(lines) + "\n"
+
+@active_tool(_ATTACK)
+async def msfconsole_run(module: str, options: Dict[str, str], action: str = "run") -> str:
+    """
+    Run a Metasploit module non-interactively via RC file.
+
+    Args:
+        module: Module path (e.g. 'auxiliary/scanner/ssh/ssh_version')
+        options: Dict of option name → value. Host options (RHOSTS, DHOST, ...) must be
+            in scope; an option the server does not know is refused until the operator
+            allows it in the scope file.
+        action: 'run' or 'check'
+    """
+    script = build_msf_script(module, options, action)
     rc_path = os.path.join(RESULTS_PATH, _unique_name("msf", module.replace("/", "_"), ext="rc"))
-    _write_private(rc_path, "\n".join(rc_lines) + "\n")
+    _write_private(rc_path, script)
     cmd = ["msfconsole", "-q", "-r", rc_path]
     result = await _run(cmd, timeout=1800)
     log_scan("msfconsole", module, redact_cmd(cmd), "success" if result["success"] else "failed", rc_path)

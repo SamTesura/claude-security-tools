@@ -1,0 +1,232 @@
+"""Tests for mcp_security_server.py. No scan tool runs: every command is stubbed.
+
+    pip install "mcp<2" pytest
+    python -m pytest tests
+"""
+
+import asyncio
+import importlib.util
+import json
+import shlex
+import sys
+from pathlib import Path
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+SERVER = Path(__file__).resolve().parent.parent / "mcp_security_server.py"
+SCOPE = {
+    "cidrs": ["10.0.0.0/24", "10.0.2.0/24"],
+    "hosts": ["lab.test"],
+    "url_patterns": [],
+    "msf_options": ["FilePath"],
+}
+LOOKUP_TOOLS = {"get_scan_history", "searchsploit_lookup"}
+ACTIVE_TOOLS = {
+    "nmap_basic", "nmap_advanced", "nikto_scan", "sqlmap_scan", "wpscan_scan",
+    "dirb_scan", "hydra_bruteforce", "john_crack", "msfconsole_run",
+}
+
+
+@pytest.fixture
+def env(tmp_path):
+    (tmp_path / "scope.json").write_text(json.dumps(SCOPE))
+    lists = tmp_path / "wordlists"
+    lists.mkdir()
+    (lists / "users.txt").write_text("admin\n")
+    (tmp_path / "secret.txt").write_text("not a wordlist\n")
+    return {
+        "MCP_SCOPE_FILE": str(tmp_path / "scope.json"),
+        "SCAN_DB_PATH": str(tmp_path / "scans.db"),
+        "RESULTS_PATH": str(tmp_path / "results"),
+        "MCP_WORDLIST_DIRS": str(lists),
+        "MCP_READ_ONLY": "0",
+    }
+
+
+def load(monkeypatch, env):
+    """Import a fresh copy of the server under the given environment."""
+    for name in ("MCP_SCOPE_FILE", "MCP_SCOPE_MODE", "MCP_READ_ONLY", "MCP_WORDLIST_DIRS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    spec = importlib.util.spec_from_file_location("server_under_test", SERVER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.commands = []
+
+    def record(cmd, timeout=300):
+        module.commands.append(cmd)
+        return {"success": True, "stdout": "", "stderr": "", "returncode": 0}
+
+    module.run_command = record
+    return module
+
+
+@pytest.fixture
+def server(monkeypatch, env):
+    return load(monkeypatch, env)
+
+
+def run_msf(server, options, module="auxiliary/scanner/ssh/ssh_version", **kwargs):
+    asyncio.run(server.msfconsole_run(module, options, **kwargs))
+    return Path(server.commands[-1][-1]).read_text().splitlines()
+
+
+# --- Metasploit script -------------------------------------------------------
+
+@pytest.mark.parametrize("value", [
+    "<%", "a <b", "a> b", "<ruby>", "one\ntwo", "one\rtwo", "one\x0btwo", "caf\u00e9", "a\u2028b",
+])
+def test_option_value_cannot_reach_the_script_interpreter(server, value):
+    for name in ("USERNAME", "RHOSTS", "FILEPATH"):
+        with pytest.raises(ValueError):
+            asyncio.run(server.msfconsole_run("auxiliary/scanner/ssh/ssh_version", {name: value}))
+    assert server.commands == []
+
+
+def test_option_value_is_checked_in_audit_mode_too(monkeypatch, env):
+    del env["MCP_SCOPE_FILE"]
+    server = load(monkeypatch, {**env, "MCP_SCOPE_MODE": "audit"})
+    for options in ({"ANYTHING": "<%"}, {"ANYTHING": "file:/etc/hostname"}, {"RHOSTS": "x file:/etc/hostname"}):
+        with pytest.raises(ValueError):
+            run_msf(server, options)
+    assert run_msf(server, {"ANYTHING": "ok", "RHOSTS": "192.0.2.1"})[1:3] == [
+        "set ANYTHING ok", "set RHOSTS 192.0.2.1"]
+
+
+@pytest.mark.parametrize("value", ["plain", "two words", "it's", 'a "b" \\c', "-g", "", "#x", " lead", "p%40ss&;$`"])
+def test_metasploit_reads_back_the_exact_value(server, value):
+    # Metasploit splits a line with Ruby's Shellwords, which follows the same rules as shlex.
+    line = run_msf(server, {"PASSWORD": value})[1]
+    assert shlex.split(line) == ["set", "PASSWORD", value]
+
+
+def test_script_layout(server):
+    assert run_msf(server, {"RHOSTS": "10.0.0.5, lab.test", "RPORT": 22, "THREADS": "4"}, action="check") == [
+        "use auxiliary/scanner/ssh/ssh_version",
+        "set RHOSTS 10.0.0.5 lab.test", "set RPORT 22", "set THREADS 4", "check", "exit",
+    ]
+
+
+@pytest.mark.parametrize("module", ["exploit/x/y", "auxiliary/x\nexit", "auxiliary/<x", "auxiliary/x y"])
+def test_module_restriction(server, module):
+    with pytest.raises(ValueError):
+        run_msf(server, {}, module=module)
+
+
+# --- Scope -------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["RHOSTS", "rhost", "DHOST", "VHOST", "RHOSTNAME", "DOMAIN", "NS", "DomainControllerRhost"])
+def test_every_host_option_is_scope_checked(server, name):
+    run_msf(server, {name: "10.0.0.5"})
+    for outside in ("192.0.2.1", "10.0.0.5 192.0.2.1", "10.0.0.5,192.0.2.1", "http://192.0.2.1/", "0.0.0.0/0", "other.test"):
+        with pytest.raises(PermissionError):
+            run_msf(server, {name: outside})
+    for odd in ('"10.0.0.5"', "10.0.0.5\\", "f'i'le:/etc/hostname"):
+        with pytest.raises(ValueError):
+            run_msf(server, {name: odd})
+
+
+@pytest.mark.parametrize("name", ["Proxies", "SRVHOST", "LHOST", "SOME_NEW_HOST_OPTION"])
+def test_unknown_option_is_refused_when_scope_is_enforced(server, name):
+    with pytest.raises(PermissionError, match="msf_options"):
+        run_msf(server, {name: "10.0.0.5"})
+
+
+def test_operator_can_allow_an_option(server):
+    assert "set FILEPATH /etc/issue" in run_msf(server, {"FILEPATH": "/etc/issue"})
+
+
+@pytest.mark.parametrize("target, allowed", [
+    ("10.0.0.1-20", True), ("10.0.0.0/25", True), ("10.0.0.0/23", False), ("10.0.1.7", False),
+])
+def test_scope_targets(server, target, allowed):
+    if allowed:
+        server.enforce_scope_target(target)
+    else:
+        with pytest.raises(PermissionError):
+            server.enforce_scope_target(target)
+
+
+def test_range_with_a_hole_is_refused(monkeypatch, env, tmp_path):
+    (tmp_path / "scope.json").write_text(json.dumps({"cidrs": ["10.0.0.0/30", "10.0.0.248/29"]}))
+    server = load(monkeypatch, env)
+    server.enforce_scope_target("10.0.0.1-3")
+    with pytest.raises(PermissionError):
+        server.enforce_scope_target("10.0.0.1-254")
+
+
+# --- Wordlists ---------------------------------------------------------------
+
+def bad_wordlists(env):
+    lists = Path(env["MCP_WORDLIST_DIRS"])
+    secret = lists.parent / "secret.txt"
+    return [str(secret), "/etc/passwd", str(lists), str(lists / "missing.txt"),
+            f"{lists}/../secret.txt", f"{lists}/users.txt,{secret}", f"{lists}-other/x"]
+
+
+def test_only_wordlists_can_be_used_as_wordlists(server, env):
+    good = str(Path(env["MCP_WORDLIST_DIRS"]) / "users.txt")
+
+    def calls(path):
+        return [
+            server.hydra_bruteforce("10.0.0.5", "ssh", path, good),
+            server.hydra_bruteforce("10.0.0.5", "ssh", good, path),
+            server.dirb_scan("http://10.0.0.5/", wordlist=path),
+            server.john_crack("hash", wordlist=path),
+            server.msfconsole_run("auxiliary/scanner/ssh/ssh_login", {"PASS_FILE": path}),
+        ]
+
+    for call in calls(good):
+        asyncio.run(call)
+    assert len(server.commands) == 5
+    for path in bad_wordlists(env):
+        for call in calls(path):
+            with pytest.raises(ValueError):
+                asyncio.run(call)
+    assert len(server.commands) == 5
+
+
+def test_john_show_needs_no_wordlist(server):
+    asyncio.run(server.john_crack("hash", show=True))
+    assert "--show" in server.commands[-1]
+
+
+# --- Read-only mode and hints, over a real MCP connection ----------------------
+
+def over_stdio(env, call=None):
+    async def session():
+        params = StdioServerParameters(command=sys.executable, args=[str(SERVER)], env=env)
+        async with stdio_client(params) as streams, ClientSession(*streams) as client:
+            await client.initialize()
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            result = await client.call_tool(*call) if call else None
+            return tools, result
+    return asyncio.run(session())
+
+
+@pytest.mark.parametrize("flag", [None, "", "1", "true"])
+def test_read_only_is_the_default(env, flag):
+    del env["MCP_READ_ONLY"]
+    if flag is not None:
+        env["MCP_READ_ONLY"] = flag
+    tools, result = over_stdio(env, ("nmap_basic", {"target": "10.0.0.5"}))
+    assert set(tools) == LOOKUP_TOOLS
+    assert result.isError
+
+
+def test_all_tools_with_read_only_off(env):
+    tools, result = over_stdio(env, ("msfconsole_run", {
+        "module": "auxiliary/scanner/ssh/ssh_version", "options": {"USERNAME": "<%"}}))
+    assert set(tools) == LOOKUP_TOOLS | ACTIVE_TOOLS
+    assert {n for n, t in tools.items() if t.annotations.readOnlyHint} == LOOKUP_TOOLS
+    assert {n for n, t in tools.items() if t.annotations.destructiveHint} == {
+        "sqlmap_scan", "hydra_bruteforce", "msfconsole_run"}
+    assert result.isError and "printable ASCII" in result.content[0].text
+
+
+def test_unclear_read_only_value_stops_the_server(monkeypatch, env):
+    with pytest.raises(RuntimeError, match="MCP_READ_ONLY"):
+        load(monkeypatch, {**env, "MCP_READ_ONLY": "maybe"})

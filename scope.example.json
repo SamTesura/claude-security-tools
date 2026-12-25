@@ -10,5 +10,7 @@
   "url_patterns": [
     "^https?://localhost(:[0-9]+)?(/.*)?$",
     "^https?://testphp\\.vulnweb\\.com(/.*)?$"
-  ]
+  ],
+  "_msf_options_comment": "Extra Metasploit option names to accept. Only add options that cannot name a target: hosts in them are not checked against this file.",
+  "msf_options": []
 }
