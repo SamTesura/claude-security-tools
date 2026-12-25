@@ -131,9 +131,10 @@ def _load_scope():
     _SCOPE = {
         "mode": "enforce",
         "cidrs": [ipaddress.ip_network(c, strict=False) for c in data.get("cidrs", [])],
-        "hosts": set(data.get("hosts", [])),
+        "hosts": {h.lower() for h in data.get("hosts", [])},
         "url_patterns": [re.compile(p) for p in data.get("url_patterns", [])],
         "msf_options": {o.upper() for o in data.get("msf_options", [])},
+        "msf_modules": set(data.get("msf_modules", [])),
     }
     print(
         f"[security-mcp] scope ENFORCED from {SCOPE_FILE}: "
@@ -157,7 +158,7 @@ def enforce_scope_target(target: str) -> None:
     """Reject IP / CIDR / range / hostname targets outside scope."""
     if _SCOPE["mode"] == "audit":
         return
-    if target in _SCOPE["hosts"]:
+    if target.lower() in _SCOPE["hosts"]:
         return
     # Single IP literal.
     try:
@@ -360,6 +361,7 @@ def run_command(cmd: List[str], timeout: int = 300) -> Dict:
     try:
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,  # ours is the MCP connection; a tool must not read it
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,  # own process group for full-tree kill
@@ -609,7 +611,7 @@ Result File: {row[6] or 'N/A'}
     return output
 
 # NIKTO
-@active_tool(_SCAN)
+@active_tool(_ATTACK)
 async def nikto_scan(target: str, port: int = 80, ssl: bool = False, tuning: Optional[str] = None) -> str:
     """
     Nikto web server vulnerability scan.
@@ -674,6 +676,10 @@ async def sqlmap_scan(
         raise ValueError("crawl must be 0-10")
     cmd = ["sqlmap", "-u", url, "--batch", "--level", str(level),
            "--risk", str(risk), "--technique", technique, "--random-agent"]
+    if _SCOPE["mode"] == "enforce":
+        # Keeps redirects and crawled links on the host that was checked.
+        host = re.escape(urlparse(url).hostname or "")
+        cmd += ["--scope", rf"^https?://([^/?#@]*@)?\[?{host}\]?(:\d+)?([/?#]|$)"]
     if crawl > 0:
         cmd += ["--crawl", str(crawl)]
     if forms:
@@ -832,7 +838,7 @@ async def hydra_bruteforce(
 async def john_crack(
     hash_content: str,
     hash_format: Optional[str] = None,
-    wordlist: str = "/usr/share/wordlists/rockyou.txt",
+    wordlist: str = "/usr/share/wordlists/custom/rockyou.txt",
     show: bool = False,
     max_runtime: int = 1800,
 ) -> str:
@@ -842,7 +848,8 @@ async def john_crack(
     Args:
         hash_content: Raw hash text (one per line). Written to a temp file.
         hash_format: --format= name (e.g. nt, sha512crypt, NT, raw-md5)
-        wordlist: Wordlist in one of the allowed wordlist folders (default rockyou.txt)
+        wordlist: Wordlist in one of the allowed wordlist folders (default: the
+            rockyou.txt that setup.sh downloads)
         show: Run --show to display already-cracked passwords
         max_runtime: Wall-clock limit seconds (max 1800)
     """
@@ -872,6 +879,9 @@ async def john_crack(
     return f"{s} John Complete\nHashes: {hash_path}\n\n{result['stdout']}\n{result['stderr']}"
 
 # METASPLOIT
+MSF_MODULES_DIR = "/usr/share/metasploit-framework/modules"
+# Modules that send to whatever is on the network, or dial, without using RHOSTS.
+_MSF_UNSCOPED_MODULES = ("auxiliary/scanner/discovery/ipv6_", "auxiliary/scanner/telephony/")
 # Options that name a host. Their values go through the scope check.
 _MSF_TARGET_OPTIONS = {
     "RHOSTS", "RHOST", "RHOSTNAME", "VHOST", "DHOST", "DOMAIN", "NS",
@@ -879,16 +889,18 @@ _MSF_TARGET_OPTIONS = {
 }
 # Options that name a wordlist file inside the container.
 _MSF_WORDLIST_OPTIONS = {"USER_FILE", "PASS_FILE", "USERPASS_FILE", "WORDLIST", "DICTIONARY"}
-# Common options known not to name a host or a local file. With a scope file, an
-# option in none of these sets is refused, since it could carry a target past the
-# scope check; the operator can allow more names under "msf_options" in that file.
+# Common options that, in the modules reachable by default, name neither a host nor
+# a local file nor code. An option in none of these sets is refused: it could carry
+# a target past the scope check, or a file or program into the module. The operator
+# can allow more names under "msf_options" in the scope file.
 _MSF_PLAIN_OPTIONS = {
     "RPORT", "PORTS", "THREADS", "TIMEOUT", "CONNECTTIMEOUT", "CONCURRENCY", "DELAY",
     "JITTER", "RETRIES", "BATCHSIZE", "SSL", "SSLVERSION", "VERBOSE", "SHOWPROGRESS",
     "TARGETURI", "URI", "PATH", "METHOD", "USERAGENT", "HTTPUSERNAME", "HTTPPASSWORD",
     "USERNAME", "PASSWORD", "BLANK_PASSWORDS", "USER_AS_PASS", "STOP_ON_SUCCESS",
     "BRUTEFORCE_SPEED", "SMBUSER", "SMBPASS", "SMBDOMAIN", "SMBSHARE", "SHARE",
-    "DATABASE", "COMMUNITY", "VERSION", "ACTION", "SESSION",
+    "DATABASE", "COMMUNITY", "VERSION", "ACTION", "SESSION", "DEPTH", "COUNT",
+    "SSH_TIMEOUT", "ANONYMOUS_LOGIN", "CREATESESSION", "FTPUSER", "FTPPASS", "HTTP_METHOD",
 }
 
 def _msf_set_line(name: str, value: str) -> str:
@@ -916,32 +928,48 @@ def _msf_set_line(name: str, value: str) -> str:
         return f"set {name} {' '.join(targets)}"
     if key in _MSF_WORDLIST_OPTIONS:
         value = sanitize_wordlist(value)
-    elif (
-        _SCOPE["mode"] == "enforce"
-        and key not in _MSF_PLAIN_OPTIONS
-        and key not in _SCOPE["msf_options"]
-    ):
+    elif key not in _MSF_PLAIN_OPTIONS and key not in _SCOPE.get("msf_options", ()):
         raise PermissionError(
-            f"Option {name!r} is not on the list of options known to be safe for the scope "
-            'check. If it cannot name a target, add it under "msf_options" in MCP_SCOPE_FILE.'
+            f"Option {name!r} is not on the list of options known to be safe. If it cannot name "
+            'a target, a local file or a command, add it under "msf_options" in MCP_SCOPE_FILE.'
         )
     # Quoted, so Metasploit sets exactly the value checked above.
     return f"set {name} {shlex.quote(value)}"
 
-def build_msf_script(module: str, options: Dict[str, str], action: str) -> str:
-    """Render a validated Metasploit script; every line is built from checked parts."""
-    # Hard restriction: only auxiliary/* and post/* modules are reachable via MCP.
+def _check_msf_module(module: str, options: Dict[str, str]) -> None:
+    """Only real auxiliary/post modules, and in enforce mode only ones aimed at RHOSTS."""
     # exploit/* launches must stay in human-driven msfconsole.
     if not re.fullmatch(r'(auxiliary|post)/[a-zA-Z0-9_/\-]+', module):
         raise ValueError(
             "Only auxiliary/* and post/* modules are allowed via MCP. "
             "exploit/* requires a human in the loop."
         )
+    # `use` also accepts old names and search words, which can select an exploit.
+    # A name with a file of its own is the module it says it is.
+    if not any(os.path.isfile(f"{MSF_MODULES_DIR}/{module}{ext}") for ext in (".rb", ".py", ".go")):
+        raise ValueError(f"No module named {module!r} in {MSF_MODULES_DIR}")
+    if (
+        _SCOPE["mode"] == "audit"
+        or module in _SCOPE["msf_modules"]
+        or module.startswith("post/")  # acts on a session, and a new console has none
+    ):
+        return
+    if not module.startswith("auxiliary/scanner/") or module.startswith(_MSF_UNSCOPED_MODULES):
+        raise PermissionError(
+            f"Module {module!r} may act on something other than RHOSTS, so the scope check cannot "
+            'cover it. To allow it anyway, add it under "msf_modules" in MCP_SCOPE_FILE.'
+        )
+    if not any(k.upper() in ("RHOSTS", "RHOST") and str(v).strip(", ") for k, v in options.items()):
+        raise ValueError("Set RHOSTS: without it a module can fall back to a target of its own.")
+
+def build_msf_script(module: str, options: Dict[str, str], action: str) -> str:
+    """Render a validated Metasploit script; every line is built from checked parts."""
+    _check_msf_module(module, options)
     if action not in ("run", "check"):
         raise ValueError("action must be run|check (exploit is blocked by module restriction)")
     lines = [f"use {module}"]
     lines += [_msf_set_line(name, str(value)) for name, value in options.items()]
-    lines += [action, "exit"]
+    lines += [action, "exit -y"]  # -y: quit even when the module left a session open
     return "\n".join(lines) + "\n"
 
 @active_tool(_ATTACK)
@@ -950,10 +978,11 @@ async def msfconsole_run(module: str, options: Dict[str, str], action: str = "ru
     Run a Metasploit module non-interactively via RC file.
 
     Args:
-        module: Module path (e.g. 'auxiliary/scanner/ssh/ssh_version')
-        options: Dict of option name → value. Host options (RHOSTS, DHOST, ...) must be
-            in scope; an option the server does not know is refused until the operator
-            allows it in the scope file.
+        module: Full module path (e.g. 'auxiliary/scanner/ssh/ssh_version'). With a scope
+            file, auxiliary modules other than scanners need the operator's OK in it.
+        options: Dict of option name → value. Scanners need RHOSTS. Host options (RHOSTS,
+            DHOST, ...) must be in scope; an option the server does not know is refused
+            until the operator allows it in the scope file.
         action: 'run' or 'check'
     """
     script = build_msf_script(module, options, action)
