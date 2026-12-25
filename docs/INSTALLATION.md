@@ -189,7 +189,7 @@ To let Claude scan:
 
 Set it back to `1` the same way when you're done.
 
-The scope file limits targets, not modules: a Metasploit module that contacts a fixed address of its own is not covered, so read the call before you approve it.
+With a scope file, Metasploit is limited to `auxiliary/scanner/*` modules with `RHOSTS` set, and `post/*`. You can allow other modules under `msf_modules` and other options under `msf_options`, but the scope file can't limit what those reach, so read each call before you approve it.
 
 ---
 
@@ -241,13 +241,16 @@ The container no longer starts by itself. Run `docker-compose up -d`, then resta
 | What you see | Why | What to do |
 |---|---|---|
 | Only `get_scan_history` and `searchsploit_lookup` are listed | Read-only mode is on | Set `MCP_READ_ONLY=0` in `.env`, run `docker-compose up -d`, restart Claude Desktop |
-| `Option '...' is not on the list of options known to be safe` | Metasploit options are checked by name when a scope file is used | If the option can't name a target, add it under `msf_options` in the scope file |
+| `Option '...' is not on the list of options known to be safe` | Metasploit options are checked by name | If the option can't name a target, a local file or a command, add it under `msf_options` in the scope file |
+| `Module '...' may act on something other than RHOSTS` | The scope file can't limit such a module | If you accept that, add its full name under `msf_modules` in the scope file |
+| `No module named '...'` | Only full names of installed modules work, not old names or search words | Look the name up with `search` in `msfconsole` |
+| `Target '...' not in scope` for `DOMAIN` or `VHOST` | Those name a host or domain too | Add the name under `hosts` in the scope file |
 | `only printable ASCII without < or > is allowed` | Such a value could run code in Metasploit | Run that module by hand in `msfconsole` |
 | `wordlist must be an existing file in ...` | Wordlists only come from the wordlist folders | Put the file in `./wordlists` and use `/usr/share/wordlists/custom/<file>` |
-| `rockyou.txt` is refused | Kali ships it compressed as `rockyou.txt.gz` | Let `setup.sh` download it, then use `/usr/share/wordlists/custom/rockyou.txt` |
-| `MCP_READ_ONLY must be 1 or 0` in the log | The value in `.env` is something else | Use `1` or `0` |
+| `rockyou.txt` is refused | Kali ships it compressed as `rockyou.txt.gz` | Let `setup.sh` download it, then use `/usr/share/wordlists/custom/rockyou.txt` (John's default) |
+| `MCP_READ_ONLY must be 1 or 0` in Claude Desktop's MCP log | The value in `.env` is something else | Use `1` or `0` |
 
-To check which version is running: `docker-compose exec mcp-security grep __version__ /root/mcp_security_server.py`
+After editing `scope.example.json`, rebuild with `docker-compose build && docker-compose up -d`. To check which version is running: `docker-compose exec mcp-security grep __version__ /root/mcp_security_server.py`
 
 ---
 
@@ -255,13 +258,15 @@ To check which version is running: `docker-compose exec mcp-security grep __vers
 
 Removing the entry from Claude Desktop's config only cuts Claude's connection. The container keeps running as root, with host networking, until you stop it.
 
-**Stop it** (nothing is lost; start again with `docker-compose up -d`):
+**Stop it** (start again with `docker-compose up -d`):
 
 ```bash
 cd ~/claude-security-tools
 docker-compose down
 docker ps --filter name=mcp-security-server   # should list nothing
 ```
+
+Scan history and results in `data/` stay. John's list of cracked passwords and Metasploit's loot live inside the container, so `down` deletes them, and so does an `up -d` after a rebuild or a changed setting. Use `docker-compose stop` and `docker-compose start` to keep them.
 
 **Remove it completely:**
 

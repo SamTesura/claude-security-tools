@@ -23,13 +23,15 @@ Model Context Protocol (MCP) allows Claude to interact with external tools and s
 
 ## What's New in v1.2.0
 
-Security release. **Rebuild the container** to get it: `docker-compose build --pull && docker-compose up -d`.
+Security release. **Rebuild the container** to get it: `git pull && docker-compose build --pull && docker-compose up -d`.
 
 - **Metasploit options can no longer run code** — an option value containing template markup was evaluated by Metasploit as it loaded the generated script, which bypassed the scope file and the `auxiliary/*`/`post/*` limit. Option values are now limited to printable ASCII without `<` or `>`, `file:` values are refused, and the rest is quoted.
-- **Metasploit scope check covers every host option** — not only `RHOSTS`, also `DHOST`, `VHOST`, `DOMAIN` and others. With a scope file, an option the server doesn't know is refused; allow it by name under `msf_options` in the scope file.
+- **Metasploit scope check covers more than `RHOSTS`** — `DHOST`, `VHOST`, `DOMAIN` and other host options are checked too, and an option the server doesn't know is refused. With a scope file, scanners need `RHOSTS`, and other auxiliary modules are refused. Allow more by name under `msf_options` and `msf_modules` in the scope file.
+- **Only real Metasploit module names** — old names and search words, which could select an exploit, are refused.
 - **Read-only by default** — Claude only gets the scan history and Searchsploit until you set `MCP_READ_ONLY=0` in `.env` and run `docker-compose up -d`. Tools now also tell Claude whether they only read or can do damage.
 - **Wordlists only from wordlist folders** — Hydra, Dirb, John and Metasploit refuse any other file. Put your own lists in `./wordlists` and use them as `/usr/share/wordlists/custom/<file>`.
 - **The container no longer starts by itself** — after a reboot, or once stopped, run `docker-compose up -d`. See [Stop or remove the server](docs/INSTALLATION.md#stop-or-remove-the-server).
+- SQLmap stays on the checked host when a site redirects it, and no tool can read or hold up Claude's connection to the server.
 - An IP range such as `10.0.0.1-254` must now be in scope in full, not only at both ends.
 
 If something that worked before is now refused, see [Troubleshooting](docs/INSTALLATION.md#a-tool-is-missing-or-refuses-a-call-after-updating-to-v120).
