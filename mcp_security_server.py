@@ -624,6 +624,8 @@ async def nikto_scan(target: str, port: int = 80, ssl: bool = False, tuning: Opt
     """
     target = sanitize_target(target)
     enforce_scope_target(target)
+    if "/" in target:  # Nikto would read an existing file of that name as a host list
+        raise ValueError("target must be one hostname or IP")
     if not (1 <= port <= 65535):
         raise ValueError("port must be 1-65535")
     cmd = ["nikto", "-h", target, "-p", str(port), "-ask", "no"]
@@ -677,9 +679,10 @@ async def sqlmap_scan(
     cmd = ["sqlmap", "-u", url, "--batch", "--level", str(level),
            "--risk", str(risk), "--technique", technique, "--random-agent"]
     if _SCOPE["mode"] == "enforce":
-        # Keeps redirects and crawled links on the host that was checked.
+        # Keeps redirects, page refreshes and crawled links on the host that was checked.
         host = re.escape(urlparse(url).hostname or "")
-        cmd += ["--scope", rf"^https?://([^/?#@]*@)?\[?{host}\]?(:\d+)?([/?#]|$)"]
+        cmd += ["--answers", "refresh intent=N",
+                "--scope", rf"^https?://([^/?#@]*@)?\[?{host}\]?(:\d+)?([/?#]|$)"]
     if crawl > 0:
         cmd += ["--crawl", str(crawl)]
     if forms:
@@ -880,8 +883,13 @@ async def john_crack(
 
 # METASPLOIT
 MSF_MODULES_DIR = "/usr/share/metasploit-framework/modules"
-# Modules that send to whatever is on the network, or dial, without using RHOSTS.
-_MSF_UNSCOPED_MODULES = ("auxiliary/scanner/discovery/ipv6_", "auxiliary/scanner/telephony/")
+# Scanners known to ignore RHOSTS: they broadcast, listen, dial or contact a service
+# of their own. oracle_login hands the target to nmap instead of scanning itself.
+_MSF_UNSCOPED_MODULES = tuple("auxiliary/scanner/" + name for name in (
+    "dect/", "discovery/ipv6_", "http/azure_ad_login", "http/enum_wayback",
+    "jenkins/jenkins_udp_broadcast_enum", "msmail/", "oracle/oracle_login", "rogue/",
+    "scada/bacnet_l3", "scada/profinet_siemens", "ssh/ssh_enum_git_keys", "telephony/", "voice/",
+))
 # Options that name a host. Their values go through the scope check.
 _MSF_TARGET_OPTIONS = {
     "RHOSTS", "RHOST", "RHOSTNAME", "VHOST", "DHOST", "DOMAIN", "NS",
@@ -890,17 +898,31 @@ _MSF_TARGET_OPTIONS = {
 # Options that name a wordlist file inside the container.
 _MSF_WORDLIST_OPTIONS = {"USER_FILE", "PASS_FILE", "USERPASS_FILE", "WORDLIST", "DICTIONARY"}
 # Common options that, in the modules reachable by default, name neither a host nor
-# a local file nor code. An option in none of these sets is refused: it could carry
-# a target past the scope check, or a file or program into the module. The operator
-# can allow more names under "msf_options" in the scope file.
+# a local file nor code, with the form each may take. The form matters: some modules
+# paste an option into a command line and rely on Metasploit having checked its type.
+# An option in none of these sets is refused: it could carry a target past the scope
+# check, or a file or program into the module. The operator can allow more names
+# under "msf_options" in the scope file.
 _MSF_PLAIN_OPTIONS = {
-    "RPORT", "PORTS", "THREADS", "TIMEOUT", "CONNECTTIMEOUT", "CONCURRENCY", "DELAY",
-    "JITTER", "RETRIES", "BATCHSIZE", "SSL", "SSLVERSION", "VERBOSE", "SHOWPROGRESS",
-    "TARGETURI", "URI", "PATH", "METHOD", "USERAGENT", "HTTPUSERNAME", "HTTPPASSWORD",
-    "USERNAME", "PASSWORD", "BLANK_PASSWORDS", "USER_AS_PASS", "STOP_ON_SUCCESS",
-    "BRUTEFORCE_SPEED", "SMBUSER", "SMBPASS", "SMBDOMAIN", "SMBSHARE", "SHARE",
-    "DATABASE", "COMMUNITY", "VERSION", "ACTION", "SESSION", "DEPTH", "COUNT",
-    "SSH_TIMEOUT", "ANONYMOUS_LOGIN", "CREATESESSION", "FTPUSER", "FTPPASS", "HTTP_METHOD",
+    name: form
+    for form, names in {
+        r"\d{1,9}": (
+            "RPORT THREADS TIMEOUT CONNECTTIMEOUT CONCURRENCY DELAY JITTER RETRIES BATCHSIZE "
+            "DEPTH COUNT BRUTEFORCE_SPEED SSH_TIMEOUT"
+        ),
+        r"-?\d{1,9}": "SESSION",
+        r"[0-9,\- ]+": "PORTS",
+        r"(?i:true|false|yes|no|on|off|1|0)": (
+            "SSL VERBOSE SHOWPROGRESS BLANK_PASSWORDS USER_AS_PASS STOP_ON_SUCCESS "
+            "ANONYMOUS_LOGIN CREATESESSION"
+        ),
+        r"[A-Za-z0-9_. \-]+": "SSLVERSION METHOD HTTP_METHOD ACTION VERSION",
+        r".*": (
+            "TARGETURI URI PATH USERAGENT HTTPUSERNAME HTTPPASSWORD USERNAME PASSWORD SMBUSER "
+            "SMBPASS SMBDOMAIN SMBSHARE SHARE DATABASE COMMUNITY FTPUSER FTPPASS"
+        ),
+    }.items()
+    for name in names.split()
 }
 
 def _msf_set_line(name: str, value: str) -> str:
@@ -928,10 +950,13 @@ def _msf_set_line(name: str, value: str) -> str:
         return f"set {name} {' '.join(targets)}"
     if key in _MSF_WORDLIST_OPTIONS:
         value = sanitize_wordlist(value)
-    elif key not in _MSF_PLAIN_OPTIONS and key not in _SCOPE.get("msf_options", ()):
+    elif key in _MSF_PLAIN_OPTIONS:
+        if not re.fullmatch(_MSF_PLAIN_OPTIONS[key], value):
+            raise ValueError(f"option {name}: {value!r} is not a valid value")
+    elif key not in _SCOPE.get("msf_options", ()):
         raise PermissionError(
             f"Option {name!r} is not on the list of options known to be safe. If it cannot name "
-            'a target, a local file or a command, add it under "msf_options" in MCP_SCOPE_FILE.'
+            'a target, a local file or a command, add it under "msf_options" in a scope file (MCP_SCOPE_FILE).'
         )
     # Quoted, so Metasploit sets exactly the value checked above.
     return f"set {name} {shlex.quote(value)}"
@@ -939,7 +964,7 @@ def _msf_set_line(name: str, value: str) -> str:
 def _check_msf_module(module: str, options: Dict[str, str]) -> None:
     """Only real auxiliary/post modules, and in enforce mode only ones aimed at RHOSTS."""
     # exploit/* launches must stay in human-driven msfconsole.
-    if not re.fullmatch(r'(auxiliary|post)/[a-zA-Z0-9_/\-]+', module):
+    if not re.fullmatch(r'(auxiliary|post)(/[a-zA-Z0-9_\-]+)+', module):
         raise ValueError(
             "Only auxiliary/* and post/* modules are allowed via MCP. "
             "exploit/* requires a human in the loop."

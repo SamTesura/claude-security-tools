@@ -6,7 +6,9 @@
 
 import asyncio
 import importlib.util
+import inspect
 import json
+import os
 import re
 import shlex
 import sys
@@ -19,14 +21,15 @@ from mcp.client.stdio import stdio_client
 SERVER = Path(__file__).resolve().parent.parent / "mcp_security_server.py"
 SCOPE = {
     "cidrs": ["10.0.0.0/24", "10.0.2.0/24"],
-    "hosts": ["lab.test"],
+    "hosts": ["Lab.Test"],
     "url_patterns": [],
     "msf_options": ["FilePath"],
     "msf_modules": ["auxiliary/gather/listed"],
 }
 MODULES = (
     "auxiliary/scanner/ssh/ssh_version", "auxiliary/scanner/discovery/ipv6_multicast_ping",
-    "auxiliary/scanner/telephony/wardial", "auxiliary/gather/listed", "auxiliary/server/other",
+    "auxiliary/scanner/telephony/wardial", "auxiliary/scanner/http/azure_ad_login",
+    "auxiliary/scanner/oracle/oracle_login", "auxiliary/gather/listed", "auxiliary/server/other",
     "post/multi/gather/env",
 )
 LOOKUP_TOOLS = {"get_scan_history", "searchsploit_lookup"}
@@ -101,6 +104,21 @@ def test_option_value_cannot_reach_the_script_interpreter(server, value):
     assert server.commands == []
 
 
+@pytest.mark.parametrize("name, good, bad", [
+    ("RPORT", "443", ['443" -x "', "443 1", "", "-1", "0x1", "1\n"]),
+    ("THREADS", "10", ["ten", "1.5"]),
+    ("SESSION", "-1", ["--1", "1 2"]),
+    ("PORTS", "1-1024, 8080", ["1;2", '1"', "ssh"]),
+    ("SSL", "True", ["maybe", "true x", ""]),
+    ("METHOD", "GET", ['GET"', "GET;x"]),
+])
+def test_plain_options_must_have_their_form(server, name, good, bad):
+    assert run_msf(server, {name: good})
+    for value in bad:
+        with pytest.raises(ValueError):
+            run_msf(server, {name: value})
+
+
 @pytest.mark.parametrize("name", ["X\n<%", "<ruby>", "A B", "X\n", "", "-g"])
 def test_option_name_cannot_reach_the_script_interpreter(server, name):
     with pytest.raises(ValueError):
@@ -139,7 +157,8 @@ def test_script_layout(server):
     ]
 
 
-@pytest.mark.parametrize("module", ["exploit/x/y", "auxiliary/x\nexit", "auxiliary/<x", "auxiliary/x y"])
+@pytest.mark.parametrize("module", ["exploit/x/y", "auxiliary/x\nexit", "auxiliary/<x", "auxiliary/x y",
+                                    "auxiliary/scanner//ssh/ssh_version", "auxiliary/scanner/ssh/ssh_version/"])
 def test_module_restriction(server, module):
     with pytest.raises(ValueError):
         run_msf(server, {}, module=module)
@@ -153,7 +172,8 @@ def test_module_must_exist_under_its_own_name(server, module):
 
 @pytest.mark.parametrize("module", [
     "auxiliary/server/other", "auxiliary/scanner/discovery/ipv6_multicast_ping",
-    "auxiliary/scanner/telephony/wardial",
+    "auxiliary/scanner/telephony/wardial", "auxiliary/scanner/http/azure_ad_login",
+    "auxiliary/scanner/oracle/oracle_login",
 ])
 def test_modules_the_scope_check_cannot_cover_are_refused(server, module):
     with pytest.raises(PermissionError, match="msf_modules"):
@@ -172,13 +192,33 @@ def test_scanner_needs_a_target(server, options):
 
 
 def test_tools_cannot_read_the_client_connection(server):
-    result = server.real_run_command([sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"])
+    # Put data on this process's own input, as a client would.
+    saved, (reader, writer) = os.dup(0), os.pipe()
+    os.write(writer, b"client message\n")
+    os.close(writer)
+    os.dup2(reader, 0)
+    try:
+        result = server.real_run_command([sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"])
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+        os.close(reader)
     assert result["stdout"].strip() == "''"
+
+
+def test_nikto_target_is_a_host_not_a_file(monkeypatch, env):
+    del env["MCP_SCOPE_FILE"]
+    server = load(monkeypatch, {**env, "MCP_SCOPE_MODE": "audit"})
+    for target in ("etc/hosts", "192.0.2.0/24"):
+        with pytest.raises(ValueError):
+            asyncio.run(server.nikto_scan(target))
+    asyncio.run(server.nikto_scan("192.0.2.1"))
 
 
 def test_sqlmap_stays_on_the_checked_host(server):
     asyncio.run(server.sqlmap_scan("http://lab.test:8080/a?id=1"))
     cmd = server.commands[-1]
+    assert cmd[cmd.index("--answers") + 1] == "refresh intent=N"
     scope = re.compile(cmd[cmd.index("--scope") + 1])
     for url in ("http://lab.test:8080/b", "https://lab.test", "http://u@lab.test/?x"):
         assert scope.search(url)
@@ -276,6 +316,8 @@ def test_default_wordlist_folders(monkeypatch, env):
 
 
 def test_john_show_needs_no_wordlist(server):
+    assert inspect.signature(server.john_crack).parameters["wordlist"].default == (
+        "/usr/share/wordlists/custom/rockyou.txt")
     asyncio.run(server.john_crack("hash", show=True))
     assert "--show" in server.commands[-1]
 
