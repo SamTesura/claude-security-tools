@@ -883,13 +883,39 @@ async def john_crack(
 
 # METASPLOIT
 MSF_MODULES_DIR = "/usr/share/metasploit-framework/modules"
-# Scanners known to ignore RHOSTS: they broadcast, listen, dial or contact a service
-# of their own. oracle_login hands the target to nmap instead of scanning itself.
-_MSF_UNSCOPED_MODULES = tuple("auxiliary/scanner/" + name for name in (
-    "dect/", "discovery/ipv6_", "http/azure_ad_login", "http/enum_wayback",
-    "jenkins/jenkins_udp_broadcast_enum", "msmail/", "oracle/oracle_login", "rogue/",
-    "scada/bacnet_l3", "scada/profinet_siemens", "ssh/ssh_enum_git_keys", "telephony/", "voice/",
-))
+# Scanners accepted by default. Each one was checked in Metasploit's source: it acts
+# on RHOSTS only, and none of the options below reaches a local file, a command or
+# another host. A list of what to refuse was not enough: Metasploit has hundreds of
+# modules, some broadcast, call an outside service or write to local files, and every
+# rebuild brings new ones. The operator can allow more under "msf_modules" in the
+# scope file.
+_MSF_MODULES = {
+    f"auxiliary/scanner/{family}/{name}"
+    for family, names in {
+        "discovery": "udp_sweep",
+        "ftp": "ftp_login ftp_version",
+        "http": "dir_listing dir_scanner files_dir http_header http_version options robots_txt",
+        "imap": "imap_version",
+        "mssql": "mssql_login mssql_ping",
+        "mysql": "mysql_login mysql_version",
+        "netbios": "nbname",
+        "nfs": "nfsmount",
+        "pop3": "pop3_version",
+        "portscan": "tcp",
+        "postgres": "postgres_login postgres_version",
+        "rdp": "rdp_scanner",
+        "redis": "redis_server",
+        "smb": "smb_enumshares smb_enumusers smb_login smb_ms17_010 smb_version",
+        "smtp": "smtp_enum smtp_version",
+        "snmp": "snmp_enum snmp_login",
+        "ssh": "ssh_enumusers ssh_login ssh_version",
+        "ssl": "openssl_heartbleed",
+        "telnet": "telnet_login telnet_version",
+        "vnc": "vnc_login vnc_none_auth",
+        "winrm": "winrm_auth_methods",
+    }.items()
+    for name in names.split()
+}
 # Options that name a host. Their values go through the scope check.
 _MSF_TARGET_OPTIONS = {
     "RHOSTS", "RHOST", "RHOSTNAME", "VHOST", "DHOST", "DOMAIN", "NS",
@@ -897,7 +923,7 @@ _MSF_TARGET_OPTIONS = {
 }
 # Options that name a wordlist file inside the container.
 _MSF_WORDLIST_OPTIONS = {"USER_FILE", "PASS_FILE", "USERPASS_FILE", "WORDLIST", "DICTIONARY"}
-# Common options that, in the modules reachable by default, name neither a host nor
+# Common options that, in the modules accepted by default, name neither a host nor
 # a local file nor code, with the form each may take. The form matters: some modules
 # paste an option into a command line and rely on Metasploit having checked its type.
 # An option in none of these sets is refused: it could carry a target past the scope
@@ -912,7 +938,7 @@ _MSF_PLAIN_OPTIONS = {
         ),
         r"-?\d{1,9}": "SESSION",
         r"[0-9,\- ]+": "PORTS",
-        r"(?i:true|false|yes|no|on|off|1|0)": (
+        r"(?i:true|false|yes|no|1|0)": (
             "SSL VERBOSE SHOWPROGRESS BLANK_PASSWORDS USER_AS_PASS STOP_ON_SUCCESS "
             "ANONYMOUS_LOGIN CREATESESSION"
         ),
@@ -951,7 +977,9 @@ def _msf_set_line(name: str, value: str) -> str:
     if key in _MSF_WORDLIST_OPTIONS:
         value = sanitize_wordlist(value)
     elif key in _MSF_PLAIN_OPTIONS:
-        if not re.fullmatch(_MSF_PLAIN_OPTIONS[key], value):
+        if not re.fullmatch(_MSF_PLAIN_OPTIONS[key], value) or (
+            key == "RPORT" and not 1 <= int(value) <= 65535
+        ):
             raise ValueError(f"option {name}: {value!r} is not a valid value")
     elif key not in _SCOPE.get("msf_options", ()):
         raise PermissionError(
@@ -962,29 +990,26 @@ def _msf_set_line(name: str, value: str) -> str:
     return f"set {name} {shlex.quote(value)}"
 
 def _check_msf_module(module: str, options: Dict[str, str]) -> None:
-    """Only real auxiliary/post modules, and in enforce mode only ones aimed at RHOSTS."""
+    """Accept a module only if it is on a list, really exists and has a target."""
     # exploit/* launches must stay in human-driven msfconsole.
     if not re.fullmatch(r'(auxiliary|post)(/[a-zA-Z0-9_\-]+)+', module):
         raise ValueError(
             "Only auxiliary/* and post/* modules are allowed via MCP. "
             "exploit/* requires a human in the loop."
         )
+    listed = module in _MSF_MODULES
+    if not listed and module not in _SCOPE.get("msf_modules", ()):
+        raise PermissionError(
+            f"Module {module!r} is not on the list of modules known to act only on RHOSTS. To "
+            'allow it anyway, add it under "msf_modules" in a scope file (MCP_SCOPE_FILE).'
+        )
     # `use` also accepts old names and search words, which can select an exploit.
     # A name with a file of its own is the module it says it is.
     if not any(os.path.isfile(f"{MSF_MODULES_DIR}/{module}{ext}") for ext in (".rb", ".py", ".go")):
         raise ValueError(f"No module named {module!r} in {MSF_MODULES_DIR}")
-    if (
-        _SCOPE["mode"] == "audit"
-        or module in _SCOPE["msf_modules"]
-        or module.startswith("post/")  # acts on a session, and a new console has none
+    if listed and not any(
+        k.upper() in ("RHOSTS", "RHOST") and str(v).strip(", ") for k, v in options.items()
     ):
-        return
-    if not module.startswith("auxiliary/scanner/") or module.startswith(_MSF_UNSCOPED_MODULES):
-        raise PermissionError(
-            f"Module {module!r} may act on something other than RHOSTS, so the scope check cannot "
-            'cover it. To allow it anyway, add it under "msf_modules" in MCP_SCOPE_FILE.'
-        )
-    if not any(k.upper() in ("RHOSTS", "RHOST") and str(v).strip(", ") for k, v in options.items()):
         raise ValueError("Set RHOSTS: without it a module can fall back to a target of its own.")
 
 def build_msf_script(module: str, options: Dict[str, str], action: str) -> str:
@@ -1003,9 +1028,9 @@ async def msfconsole_run(module: str, options: Dict[str, str], action: str = "ru
     Run a Metasploit module non-interactively via RC file.
 
     Args:
-        module: Full module path (e.g. 'auxiliary/scanner/ssh/ssh_version'). With a scope
-            file, auxiliary modules other than scanners need the operator's OK in it.
-        options: Dict of option name → value. Scanners need RHOSTS. Host options (RHOSTS,
+        module: Full module path (e.g. 'auxiliary/scanner/ssh/ssh_version'). Common scanners
+            are allowed; any other module needs the operator's OK in the scope file.
+        options: Dict of option name → value. RHOSTS is required. Host options (RHOSTS,
             DHOST, ...) must be in scope; an option the server does not know is refused
             until the operator allows it in the scope file.
         action: 'run' or 'check'

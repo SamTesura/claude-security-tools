@@ -24,13 +24,13 @@ SCOPE = {
     "hosts": ["Lab.Test"],
     "url_patterns": [],
     "msf_options": ["FilePath"],
-    "msf_modules": ["auxiliary/gather/listed"],
+    "msf_modules": ["auxiliary/gather/listed", "auxiliary/old/alias", "post/words-to-search"],
 }
 MODULES = (
     "auxiliary/scanner/ssh/ssh_version", "auxiliary/scanner/discovery/ipv6_multicast_ping",
     "auxiliary/scanner/telephony/wardial", "auxiliary/scanner/http/azure_ad_login",
     "auxiliary/scanner/oracle/oracle_login", "auxiliary/gather/listed", "auxiliary/server/other",
-    "post/multi/gather/env",
+    "auxiliary/scanner/http/some_new_module", "post/multi/gather/env",
 )
 LOOKUP_TOOLS = {"get_scan_history", "searchsploit_lookup"}
 ACTIVE_TOOLS = {
@@ -105,11 +105,14 @@ def test_option_value_cannot_reach_the_script_interpreter(server, value):
 
 
 @pytest.mark.parametrize("name, good, bad", [
-    ("RPORT", "443", ['443" -x "', "443 1", "", "-1", "0x1", "1\n"]),
+    ("RPORT", "443", ['443" -x "', "443 1", "", "-1", "0x1", "1\n", "0", "65536", "99999"]),
+    ("RPORT", "65535", []),
+    ("RPORT", "8080", []),
+    ("RPORT", "60000", []),
     ("THREADS", "10", ["ten", "1.5"]),
     ("SESSION", "-1", ["--1", "1 2"]),
     ("PORTS", "1-1024, 8080", ["1;2", '1"', "ssh"]),
-    ("SSL", "True", ["maybe", "true x", ""]),
+    ("SSL", "True", ["maybe", "true x", "", "on"]),
     ("METHOD", "GET", ['GET"', "GET;x"]),
 ])
 def test_plain_options_must_have_their_form(server, name, good, bad):
@@ -139,7 +142,9 @@ def test_options_are_checked_in_audit_mode_too(monkeypatch, env):
             run_msf(server, options)
     with pytest.raises(PermissionError):
         run_msf(server, {"SOME_LOCAL_FILE": "/etc/hostname"})
-    assert run_msf(server, {"USERNAME": "ok", "RHOSTS": "192.0.2.1"}, module="auxiliary/server/other")[1:3] == [
+    with pytest.raises(PermissionError):
+        run_msf(server, {}, module="auxiliary/server/other")
+    assert run_msf(server, {"USERNAME": "ok", "RHOSTS": "192.0.2.1"}, module="auxiliary/scanner/ssh/ssh_version")[1:3] == [
         "set USERNAME ok", "set RHOSTS 192.0.2.1"]
 
 
@@ -164,7 +169,7 @@ def test_module_restriction(server, module):
         run_msf(server, {}, module=module)
 
 
-@pytest.mark.parametrize("module", ["auxiliary/old/alias", "auxiliary/scanner", "post/words-to-search"])
+@pytest.mark.parametrize("module", ["auxiliary/old/alias", "post/words-to-search"])
 def test_module_must_exist_under_its_own_name(server, module):
     with pytest.raises(ValueError, match="No module named"):
         run_msf(server, {}, module=module)
@@ -173,16 +178,17 @@ def test_module_must_exist_under_its_own_name(server, module):
 @pytest.mark.parametrize("module", [
     "auxiliary/server/other", "auxiliary/scanner/discovery/ipv6_multicast_ping",
     "auxiliary/scanner/telephony/wardial", "auxiliary/scanner/http/azure_ad_login",
-    "auxiliary/scanner/oracle/oracle_login",
+    "auxiliary/scanner/oracle/oracle_login", "auxiliary/scanner/http/some_new_module",
+    "auxiliary/scanner/SSH/ssh_version", "auxiliary/scanner", "post/multi/gather/env",
 ])
-def test_modules_the_scope_check_cannot_cover_are_refused(server, module):
+def test_module_that_is_not_listed_is_refused(server, module):
     with pytest.raises(PermissionError, match="msf_modules"):
         run_msf(server, {}, module=module)
 
 
-def test_modules_allowed_without_rhosts(server):
-    for module in ("auxiliary/gather/listed", "post/multi/gather/env"):
-        assert server.build_msf_script(module, {}, "run") == f"use {module}\nrun\nexit -y\n"
+def test_operator_can_allow_a_module(server):
+    module = "auxiliary/gather/listed"
+    assert server.build_msf_script(module, {}, "run") == f"use {module}\nrun\nexit -y\n"
 
 
 @pytest.mark.parametrize("options", [{}, {"RHOSTS": ""}, {"RHOSTS": " , "}, {"RPORT": "22"}])
