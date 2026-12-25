@@ -275,6 +275,18 @@ def test_range_with_a_hole_is_refused(monkeypatch, env, tmp_path):
         server.enforce_scope_target("10.0.0.1-254")
 
 
+def test_ipv6_zone_cannot_carry_another_target(monkeypatch, env, tmp_path):
+    (tmp_path / "scope.json").write_text(json.dumps({"cidrs": ["fd00::/64"]}))
+    server = load(monkeypatch, env)
+    run_msf(server, {"RHOSTS": "fd00::1"})
+    server.enforce_scope_url("http://[fd00::1]/")
+    for target in ("fd00::1%x", "fd00::1%1-fd01::9", "fd00::1%1/64"):
+        with pytest.raises(PermissionError):
+            run_msf(server, {"RHOSTS": target})
+    with pytest.raises(PermissionError):
+        server.enforce_scope_url("http://[fd00::1%25x]/")
+
+
 # --- Wordlists ---------------------------------------------------------------
 
 def bad_wordlists(env):

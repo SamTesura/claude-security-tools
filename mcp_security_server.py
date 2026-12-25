@@ -160,6 +160,9 @@ def enforce_scope_target(target: str) -> None:
         return
     if target.lower() in _SCOPE["hosts"]:
         return
+    # ipaddress takes any text after a %, which a tool could read as another target.
+    if "%" in target:
+        raise PermissionError(f"Target {target!r} not in scope: write IPv6 addresses without a zone (%...).")
     # Single IP literal.
     try:
         if _ip_in_scope(ipaddress.ip_address(target)):
@@ -200,7 +203,7 @@ def enforce_scope_url(url: str) -> None:
     if host in _SCOPE["hosts"]:
         return
     try:
-        if _ip_in_scope(ipaddress.ip_address(host)):
+        if "%" not in host and _ip_in_scope(ipaddress.ip_address(host)):
             return
     except ValueError:
         pass
